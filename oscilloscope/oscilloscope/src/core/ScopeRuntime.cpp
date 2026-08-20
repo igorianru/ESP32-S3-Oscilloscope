@@ -1,0 +1,511 @@
+#include "ScopeRuntime.h"
+
+#include "../analysis/SignalAnalyzer.h"
+#include "../config/ScopeConfig.h"
+#include "../debug/Diagnostics.h"
+
+namespace scope {
+
+void ScopeRuntime::begin()
+{
+    Serial.begin(115200);
+
+    settings.begin();
+
+    currentMode.store(settings.loadMode(), std::memory_order_relaxed);
+    controls.begin();
+    componentAnalyzer.begin();
+    const bool frequencyCounterReady = frequencyCounter.begin();
+
+    Serial.printf("FREQUENCY COUNTER READY: %s\n", frequencyCounterReady ? "YES" : "NO");
+
+    // ------------------------------------------------------------
+    // 1. Сначала ADC/DMA
+    // ------------------------------------------------------------
+
+    const bool adcReady = adc.begin();
+
+    Serial.printf("ADC READY: %s\n", adcReady ? "YES" : "NO");
+
+    if (!adcReady) {
+        screen.begin();
+        screen.drawAdcError();
+
+        return;
+    }
+
+    // ------------------------------------------------------------
+    // 2. Очереди кадров
+    // ------------------------------------------------------------
+
+    freeFramesQueue = xQueueCreate(config::FRAME_BUFFER_COUNT, sizeof(ScopeFrame *));
+    readyFramesQueue = xQueueCreate(config::FRAME_BUFFER_COUNT, sizeof(ScopeFrame *));
+
+    if (freeFramesQueue == nullptr || readyFramesQueue == nullptr) {
+        Serial.println("FRAME QUEUE CREATE ERROR");
+
+        screen.begin();
+        screen.drawAdcError();
+
+        return;
+    }
+
+    for (int i = 0; i < config::FRAME_BUFFER_COUNT; i++) {
+        ScopeFrame *frame = &frames[i];
+
+        xQueueSend(freeFramesQueue, &frame, portMAX_DELAY);
+    }
+
+    // ------------------------------------------------------------
+    // 3 резервируем память под задачи
+    //
+    // Сами задачи пока будут ждать notification.
+    // ------------------------------------------------------------
+
+    const BaseType_t captureCreated =
+        xTaskCreatePinnedToCore(
+            captureTaskEntry,
+            "ScopeCapture",
+            config::CAPTURE_TASK_STACK,
+            this,
+            config::CAPTURE_TASK_PRIORITY,
+            &captureTaskHandle,
+            config::CAPTURE_TASK_CORE
+        );
+
+    const BaseType_t renderCreated =
+        xTaskCreatePinnedToCore(
+            renderTaskEntry,
+            "ScopeRender",
+            config::RENDER_TASK_STACK,
+            this,
+            config::RENDER_TASK_PRIORITY,
+            &renderTaskHandle,
+            config::RENDER_TASK_CORE
+        );
+
+    if (captureCreated != pdPASS || renderCreated != pdPASS) {
+        Serial.printf(
+            "TASK CREATE ERROR capture=%ld render=%ld\n",
+            static_cast<long>(captureCreated),
+            static_cast<long>(renderCreated)
+        );
+
+        screen.begin();
+        screen.drawAdcError();
+
+        return;
+    }
+
+    Serial.println("SCOPE TASK MEMORY RESERVED");
+
+    // ------------------------------------------------------------
+    // 4. Теперь Wi-Fi / HTTP
+    // ------------------------------------------------------------
+
+    const bool webReady = web.begin(
+        this,
+        webModeChanged,
+        webHoldChanged,
+        webActionRequested,
+        webReadMode,
+        webReadHold
+    );
+
+    Serial.printf("WEB UI READY: %s\n", webReady ? "YES" : "NO");
+
+    // ------------------------------------------------------------
+    // 5. Потом дисплей / sprite
+    // ------------------------------------------------------------
+
+    screen.begin();
+
+    // ------------------------------------------------------------
+    // 6. Всё готово — запускаем задачи
+    // ------------------------------------------------------------
+
+    started = true;
+
+    xTaskNotifyGive(captureTaskHandle);
+    xTaskNotifyGive(renderTaskHandle);
+
+    Serial.printf("TASKS READY: capture=core%d render=core%d\n", config::CAPTURE_TASK_CORE, config::RENDER_TASK_CORE);
+    Serial.printf("CURRENT MODE: %s\n", operatingModeName( getMode()));
+
+    web.publishState(getMode(), controls.isHold());
+}
+
+void ScopeRuntime::update()
+{
+    const bool holdChanged = controls.update();
+    frequencyCounter.update();
+
+    if (holdChanged) {
+        Serial.printf("HOLD: %s\n", controls.isHold() ? "ON" : "OFF");
+        web.publishState(getMode(), controls.isHold());
+    }
+
+    const int8_t encoderStep = controls.takeEncoderStep();
+
+    if (encoderStep != 0) {
+        int modeIndex =
+            static_cast<int>(getMode());
+
+        modeIndex += encoderStep;
+
+        constexpr int MODE_COUNT = 4;
+
+        if (modeIndex < 0) {
+            modeIndex = MODE_COUNT - 1;
+        }
+
+        if (modeIndex >= MODE_COUNT) {
+            modeIndex = 0;
+        }
+
+        setMode(static_cast<OperatingMode>(modeIndex));
+    }
+
+    const bool actionRequested =
+        controls.takeEncoderClick() || webActionPending.exchange(false, std::memory_order_relaxed);
+
+    if (actionRequested) {
+        if (getMode() == OperatingMode::ComponentAnalyzer) {
+            const ComponentResult result = componentAnalyzer.test();
+
+            screen.renderComponentResult(result);
+            web.publishComponentResult(result);
+
+            Serial.printf("COMPONENT: %s\n", ComponentAnalyzer::typeName(result.type));
+
+            if (result.type == ComponentType::Resistor) {
+                Serial.printf("R: %.1f ohm\n", result.resistanceOhms);
+            }
+
+            if (result.type == ComponentType::Diode) {
+                Serial.printf(
+                    "DIODE: %s -> %s  Vf=%lumV\n",
+                    ComponentAnalyzer::pinName(result.anode),
+                    ComponentAnalyzer::pinName(result.cathode),
+                    result.forwardVoltageMv
+                );
+            }
+
+            if (result.type == ComponentType::NpnTransistor || result.type == ComponentType::PnpTransistor) {
+                Serial.printf("BASE: %s\n", ComponentAnalyzer::pinName(result.base));
+
+                Serial.printf(
+                    "C/E candidates: %s / %s\n",
+                    ComponentAnalyzer::pinName(result.transistorPin1),
+                    ComponentAnalyzer::pinName(result.transistorPin2)
+                );
+
+                Serial.printf("Junction Vf: %lumV\n", result.forwardVoltageMv);
+            }
+
+            if (result.type == ComponentType::NChannelMosfet || result.type == ComponentType::PChannelMosfet) {
+                Serial.printf(
+                    "G=%s D=%s S=%s\n",
+                    ComponentAnalyzer::pinName(result.gate),
+                    ComponentAnalyzer::pinName(result.drain),
+                    ComponentAnalyzer::pinName(result.source)
+                );
+
+                Serial.printf("Body diode Vf=%lumV Channel ON=%lumV\n", result.forwardVoltageMv, result.channelOnMv);
+            }
+        }
+        else {
+            Serial.printf("ENCODER CLICK IN MODE: %s\n", operatingModeName(getMode()));
+        }
+    }
+
+    // loop() остаётся только для лёгкого управления.
+    // Захват, TFT и HTTP/WebSocket живут в отдельных задачах.
+    delay(started ? 5 : 250);
+}
+
+void ScopeRuntime::captureTaskEntry(void *argument)
+{
+    auto *runtime = static_cast<ScopeRuntime *>(argument);
+
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+    runtime->captureTask();
+}
+
+void ScopeRuntime::renderTaskEntry(void *argument)
+{
+    auto *runtime = static_cast<ScopeRuntime *>(argument);
+
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+    runtime->renderTask();
+}
+
+void ScopeRuntime::webModeChanged(void *context, OperatingMode mode)
+{
+    auto *runtime = static_cast<ScopeRuntime *>(context);
+
+    if (runtime != nullptr) {
+        runtime->setMode(mode);
+    }
+}
+
+void ScopeRuntime::webHoldChanged(void *context, bool hold)
+{
+    auto *runtime = static_cast<ScopeRuntime *>(context);
+
+    if (runtime != nullptr) {
+        runtime->setHold(hold);
+    }
+}
+
+void ScopeRuntime::webActionRequested(void *context)
+{
+    auto *runtime = static_cast<ScopeRuntime *>(context);
+
+    if (runtime != nullptr) {
+        runtime->webActionPending.store(true, std::memory_order_relaxed);
+    }
+}
+
+OperatingMode ScopeRuntime::webReadMode(void *context)
+{
+    auto *runtime = static_cast<ScopeRuntime *>(context);
+
+    if (runtime == nullptr) {
+        return OperatingMode::Oscilloscope;
+    }
+
+    return runtime->getMode();
+}
+
+bool ScopeRuntime::webReadHold(void *context)
+{
+    auto *runtime = static_cast<ScopeRuntime *>(context);
+
+    if (runtime == nullptr) {
+        return false;
+    }
+
+    return runtime->controls.isHold();
+}
+
+void ScopeRuntime::captureTask()
+{
+    while (true) {
+        if (getMode() != OperatingMode::Oscilloscope) {
+            if (adc.isReady()) {
+                adc.end();
+
+                Serial.println("ADC RELEASED FOR COMPONENT ANALYZER");
+            }
+
+            vTaskDelay(pdMS_TO_TICKS(20));
+
+            continue;
+        }
+
+        if (!adc.isReady()) {
+            const bool adcReady = adc.begin();
+
+            Serial.printf("ADC RESTORED: %s\n", adcReady ? "YES" : "NO");
+
+            if (!adcReady) {
+                vTaskDelay(pdMS_TO_TICKS(200));
+
+                continue;
+            }
+        }
+
+        if (controls.isHold()) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+
+            continue;
+        }
+
+        ScopeFrame *frame = nullptr;
+
+        if (xQueueReceive(freeFramesQueue, &frame, portMAX_DELAY) != pdTRUE || frame == nullptr) {
+            continue;
+        }
+
+    frame->sequence = ++frameSequence;
+    frame->sampleRate = adc.sampleRate();
+    frame->captureOk = adc.capture(frame->samples, frame->diagnostics);
+
+    if (frame->captureOk) {
+        prepareFrame(*frame);
+            // debug::printFrame(*frame);
+            // debug::printRawDump(*frame);
+        }
+
+        xQueueSend(readyFramesQueue, &frame, portMAX_DELAY);
+
+        taskYIELD();
+    }
+}
+
+void ScopeRuntime::renderTask()
+{
+    OperatingMode renderedMode = OperatingMode::Oscilloscope;
+    bool placeholderDrawn = false;
+
+    while (true) {
+        const OperatingMode mode = getMode();
+
+        if (mode != OperatingMode::Oscilloscope) {
+            if (!placeholderDrawn || renderedMode != mode) {
+                screen.renderModePlaceholder(mode);
+                renderedMode = mode;
+                placeholderDrawn = true;
+            }
+
+            // Возвращаем кадр, который мог успеть захватиться прямо перед
+            // переключением режима, чтобы оба frame buffer не зависли.
+            ScopeFrame *staleFrame = nullptr;
+
+            if (xQueueReceive( readyFramesQueue, &staleFrame, pdMS_TO_TICKS(20)) == pdTRUE && staleFrame != nullptr) {
+                xQueueSend(freeFramesQueue, &staleFrame, portMAX_DELAY);
+            }
+
+            vTaskDelay(pdMS_TO_TICKS(10));
+
+            continue;
+        }
+
+        placeholderDrawn = false;
+        renderedMode = mode;
+
+        ScopeFrame *frame = nullptr;
+
+        if (xQueueReceive(readyFramesQueue, &frame, pdMS_TO_TICKS(50)) != pdTRUE || frame == nullptr) {
+            continue;
+        }
+
+        // Режим мог измениться, пока этот кадр ждал в очереди.
+        if (getMode() == OperatingMode::Oscilloscope) {
+            if (frame->captureOk) {
+                screen.render(*frame, adc);
+                web.publishFrame(*frame, adc, OperatingMode::Oscilloscope, controls.isHold());
+            }
+            else {
+                screen.drawAdcError();
+                vTaskDelay(pdMS_TO_TICKS(200));
+            }
+        }
+
+        xQueueSend(freeFramesQueue, &frame, portMAX_DELAY);
+
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
+void ScopeRuntime::prepareFrame(ScopeFrame &frame)
+{
+    const bool filterApplied = analysis::prepareProcessedSamples(frame.samples, frame.processedSamples);
+
+    frame.info = analysis::analyzeSamples( frame.processedSamples, frame.sampleRate, filterApplied);
+    frame.info.digitalLike = analysis::isDigitalLikeSignal(frame.samples, frame.info.minRaw, frame.info.maxRaw);
+    frame.info.etsUsed = false;
+
+    const float referenceFrequency = frequencyCounter.hasSignal() ? frequencyCounter.frequencyHz() : 0.0f;
+
+    if (referenceFrequency >= config::ETS_AUTO_START_HZ) {
+        int etsBinsPerPeriod = 0;
+        int etsPeriodsShown = 0;
+        float etsFilledBinRatio = 0.0f;
+
+        const bool etsReady =
+            analysis::buildEquivalentTimeSamples(
+                frame.samples,
+                frame.processedSamples,
+                static_cast<float>(frame.sampleRate),
+                referenceFrequency,
+                etsBinsPerPeriod,
+                etsPeriodsShown,
+                etsFilledBinRatio
+            );
+
+        if (etsReady) {
+            frame.info.etsUsed = true;
+            frame.info.frequencyHz = referenceFrequency;
+            frame.info.frequencyValid = true;
+            frame.info.frequencyReliable = true;
+            frame.info.etsBinsPerPeriod = etsBinsPerPeriod;
+            frame.info.etsPeriodsShown = etsPeriodsShown;
+            frame.info.etsFilledBinRatio = etsFilledBinRatio;
+            frame.visibleSamples = etsBinsPerPeriod *  etsPeriodsShown;
+            frame.startSample = 0;
+
+            analysis::calculateVerticalRange(frame.info, frame.viewMin, frame.viewMax);
+
+            static uint32_t lastEtsPrintMs = 0;
+
+            if (millis() - lastEtsPrintMs >= 500) {
+                lastEtsPrintMs = millis();
+
+                Serial.printf(
+                    "ETS ACTIVE F=%.1fHz "
+                    "bins=%d periods=%d "
+                    "fill=%.1f%%\n",
+                    referenceFrequency,
+                    etsBinsPerPeriod,
+                    etsPeriodsShown,
+                    etsFilledBinRatio * 100.0f
+                );
+            }
+
+            return;
+        }
+
+        static uint32_t lastEtsFailPrintMs = 0;
+
+        if (millis() - lastEtsFailPrintMs >= 500) {
+            lastEtsFailPrintMs = millis();
+
+            Serial.printf("ETS NOT READY F=%.1fHz ""fill=%.1f%%\n", referenceFrequency, etsFilledBinRatio * 100.0f);
+        }
+    }
+
+    frame.visibleSamples = analysis::getVisibleSampleCount(frame.info);
+    frame.startSample = analysis::findTriggerStart( frame.processedSamples, frame.info, frame.visibleSamples);
+
+    analysis::calculateVerticalRange(frame.info, frame.viewMin, frame.viewMax);
+}
+
+void ScopeRuntime::setMode(OperatingMode mode)
+{
+    const OperatingMode previous = getMode();
+
+    if (previous == mode) {
+        return;
+    }
+
+    currentMode.store(mode, std::memory_order_relaxed);
+    settings.saveMode(mode);
+
+    Serial.printf("MODE: %s -> %s\n", operatingModeName(previous), operatingModeName(mode));
+
+    web.publishState(mode, controls.isHold());
+}
+
+OperatingMode ScopeRuntime::getMode() const
+{
+    return currentMode.load(std::memory_order_relaxed);
+}
+
+void ScopeRuntime::setHold(bool hold)
+{
+    if (controls.isHold() == hold) {
+        return;
+    }
+
+    controls.setHold(hold);
+
+    Serial.printf("HOLD: %s (WEB)\n", hold ? "ON" : "OFF");
+
+    web.publishState(getMode(), hold);
+}
+
+} // namespace scope
