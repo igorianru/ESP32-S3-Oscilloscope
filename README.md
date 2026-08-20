@@ -73,7 +73,7 @@ Touch и SD-карта в проекте не используются.
 
 Проект создан как часть эксперимента для YouTube-канала IgoFT.
 
-Видео: [добавить ссылку после публикации]
+Видео: [https://youtu.be/FcbMS22Ios8](https://youtu.be/FcbMS22Ios8)
 
 ## Environment
 
