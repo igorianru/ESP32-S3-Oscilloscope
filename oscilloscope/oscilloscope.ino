@@ -224,6 +224,7 @@ uint32_t captureValidSamples = 0;
 uint32_t captureInvalidResults = 0;
 uint32_t captureChunkCount = 0;
 uint32_t captureMisalignedReads = 0;
+uint32_t captureOverflowCount = 0;
 
 
 bool adcReady =
@@ -389,6 +390,17 @@ struct SignalInfo
     int minRaw = 0;
     int maxRaw = 0;
     int avgRaw = 0;
+
+    // Абсолютные экстремумы кадра.
+    //
+    // minRaw/maxRaw — робастные квантили
+    // (для масштаба и триггера), а Vpp
+    // обязан считаться по настоящим
+    // пикам, иначе короткий импульс
+    // виден на экране, но отсутствует
+    // в цифре.
+    int absMinRaw = 0;
+    int absMaxRaw = 0;
 
     int spread = 0;
 
@@ -599,6 +611,9 @@ bool captureSamples()
     captureMisalignedReads =
         0;
 
+    captureOverflowCount =
+        0;
+
 
     esp_err_t startResult =
         adc_digi_start();
@@ -644,8 +659,31 @@ bool captureSamples()
 
 
         if (
-            readResult != ESP_OK &&
-            readResult != ESP_ERR_INVALID_STATE
+            readResult ==
+            ESP_ERR_INVALID_STATE
+        ) {
+            // ----------------------------------------------------
+            // Внутренний ringbuffer драйвера переполнился,
+            // часть отсчётов потеряна.
+            //
+            // Кадр с дыркой во времени для измерения
+            // периода не годится: заполняем его заново.
+            // ----------------------------------------------------
+
+            captureOverflowCount++;
+
+
+            sampleIndex =
+                0;
+
+
+            continue;
+        }
+
+
+        if (
+            readResult !=
+            ESP_OK
         ) {
             Serial.printf(
                 "adc_digi_read_bytes: %s\n",
@@ -722,6 +760,48 @@ bool captureSamples()
 
     esp_err_t stopResult =
         adc_digi_stop();
+
+
+    // --------------------------------------------------------
+    // Дренаж ringbuffer драйвера.
+    //
+    // Пока мы дочитывали кадр, DMA продолжал
+    // складывать новые отсчёты, а adc_digi_stop()
+    // внутренний буфер НЕ очищает.
+    //
+    // Без дренажа следующий кадр начинался бы
+    // с хвоста ПРЕДЫДУЩЕГО захвата, снятого
+    // на десятки миллисекунд раньше, —
+    // скрытый временной шов внутри кадра,
+    // фантомный фазовый скачок и лишний
+    // "период" в измерении.
+    // --------------------------------------------------------
+
+    for (;;) {
+        uint32_t drainedBytes =
+            0;
+
+
+        esp_err_t drainResult =
+            adc_digi_read_bytes(
+                adcDmaBuffer,
+                sizeof(
+                    adcDmaBuffer
+                ),
+                &drainedBytes,
+                0
+            );
+
+
+        if (
+            drainResult ==
+                ESP_ERR_TIMEOUT ||
+            drainedBytes ==
+                0
+        ) {
+            break;
+        }
+    }
 
 
     captureTimeUs =
@@ -1064,14 +1144,50 @@ SignalInfo analyzeSamples(
         0;
 
 
+    int absMin =
+        65535;
+
+    int absMax =
+        0;
+
+
     for (
         int i = 0;
         i < SAMPLE_COUNT;
         i++
     ) {
-        sum +=
+        int value =
             processedSamples[i];
+
+
+        sum +=
+            value;
+
+
+        if (
+            value <
+            absMin
+        ) {
+            absMin =
+                value;
+        }
+
+
+        if (
+            value >
+            absMax
+        ) {
+            absMax =
+                value;
+        }
     }
+
+
+    info.absMinRaw =
+        absMin;
+
+    info.absMaxRaw =
+        absMax;
 
 
     info.avgRaw =
@@ -2277,15 +2393,22 @@ void drawStatus(
     // Напряжение
     // --------------------------------------------------------
 
+    // Vpp — по абсолютным экстремумам кадра,
+    // а не по робастным квантилям:
+    // квантили выкидывают ~0.5% отсчётов,
+    // и импульс с малой скважностью
+    // исчезал из цифры Vpp, оставаясь
+    // видимым на экране.
+
     uint32_t minMv =
         rawToMillivolts(
-            info.minRaw
+            info.absMinRaw
         );
 
 
     uint32_t maxMv =
         rawToMillivolts(
-            info.maxRaw
+            info.absMaxRaw
         );
 
 
@@ -2314,8 +2437,13 @@ void drawStatus(
         0;
 
 
+    int absSpread =
+        info.absMaxRaw -
+        info.absMinRaw;
+
+
     if (
-        info.spread >
+        absSpread >
         0
     ) {
         float rawViewRange =
@@ -2326,7 +2454,7 @@ void drawStatus(
         float voltageViewRange =
             vpp *
             rawViewRange /
-            info.spread;
+            absSpread;
 
 
         voltsPerDiv =
@@ -2581,7 +2709,7 @@ void printDiagnostics(
 
 
     Serial.printf(
-        "ADC cfgSR=%lu estSR=%.0f cap=%luus bytes=%lu chunks=%lu valid=%lu invalid=%lu align=%lu "
+        "ADC cfgSR=%lu estSR=%.0f cap=%luus bytes=%lu chunks=%lu valid=%lu invalid=%lu align=%lu ovf=%lu "
         "min=%d max=%d avg=%d spread=%d low=%d high=%d crossings=%d accepted=%d "
         "P=%.2f F=%.1fHz jitter=%.3f digital=%d\n",
         (unsigned long)ADC_SAMPLE_RATE,
@@ -2592,6 +2720,7 @@ void printDiagnostics(
         (unsigned long)captureValidSamples,
         (unsigned long)captureInvalidResults,
         (unsigned long)captureMisalignedReads,
+        (unsigned long)captureOverflowCount,
         info.minRaw,
         info.maxRaw,
         info.avgRaw,
