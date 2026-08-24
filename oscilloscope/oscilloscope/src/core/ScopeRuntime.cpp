@@ -137,19 +137,12 @@ void ScopeRuntime::begin()
 
 void ScopeRuntime::update()
 {
-    const bool holdChanged = controls.update();
-    frequencyCounter.update();
-
-    if (holdChanged) {
-        Serial.printf("HOLD: %s\n", controls.isHold() ? "ON" : "OFF");
-        web.publishState(getMode(), controls.isHold());
-    }
+    bool holdChanged = controls.update();
 
     const int8_t encoderStep = controls.takeEncoderStep();
 
     if (encoderStep != 0) {
-        int modeIndex =
-            static_cast<int>(getMode());
+        int modeIndex = static_cast<int>(getMode());
 
         modeIndex += encoderStep;
 
@@ -166,61 +159,99 @@ void ScopeRuntime::update()
         setMode(static_cast<OperatingMode>(modeIndex));
     }
 
+    const OperatingMode mode = getMode();
+    const bool scopeRunning = mode == OperatingMode::Oscilloscope && !controls.isHold();
+
+    /*
+     * PCNT нужен только работающему осциллографу.
+     */
+    frequencyCounter.setEnabled(scopeRunning);
+
+    if (scopeRunning) {
+        frequencyCounter.update();
+    }
+
+    if (holdChanged) {
+        Serial.printf("HOLD: %s\n", controls.isHold() ? "ON" : "OFF");
+        web.publishState(mode, controls.isHold());
+    }
+
     const bool actionRequested =
-        controls.takeEncoderClick() || webActionPending.exchange(false, std::memory_order_relaxed);
+        controls.takeEncoderClick() ||
+        webActionPending.exchange(false, std::memory_order_relaxed);
 
     if (actionRequested) {
-        if (getMode() == OperatingMode::ComponentAnalyzer) {
-            const ComponentResult result = componentAnalyzer.test();
-
-            screen.renderComponentResult(result);
-            web.publishComponentResult(result);
-
-            Serial.printf("COMPONENT: %s\n", ComponentAnalyzer::typeName(result.type));
-
-            if (result.type == ComponentType::Resistor) {
-                Serial.printf("R: %.1f ohm\n", result.resistanceOhms);
-            }
-
-            if (result.type == ComponentType::Diode) {
-                Serial.printf(
-                    "DIODE: %s -> %s  Vf=%lumV\n",
-                    ComponentAnalyzer::pinName(result.anode),
-                    ComponentAnalyzer::pinName(result.cathode),
-                    result.forwardVoltageMv
-                );
-            }
-
-            if (result.type == ComponentType::NpnTransistor || result.type == ComponentType::PnpTransistor) {
-                Serial.printf("BASE: %s\n", ComponentAnalyzer::pinName(result.base));
-
-                Serial.printf(
-                    "C/E candidates: %s / %s\n",
-                    ComponentAnalyzer::pinName(result.transistorPin1),
-                    ComponentAnalyzer::pinName(result.transistorPin2)
-                );
-
-                Serial.printf("Junction Vf: %lumV\n", result.forwardVoltageMv);
-            }
-
-            if (result.type == ComponentType::NChannelMosfet || result.type == ComponentType::PChannelMosfet) {
-                Serial.printf(
-                    "G=%s D=%s S=%s\n",
-                    ComponentAnalyzer::pinName(result.gate),
-                    ComponentAnalyzer::pinName(result.drain),
-                    ComponentAnalyzer::pinName(result.source)
-                );
-
-                Serial.printf("Body diode Vf=%lumV Channel ON=%lumV\n", result.forwardVoltageMv, result.channelOnMv);
-            }
+        if (mode == OperatingMode::ComponentAnalyzer) {
+            /*
+             * Не запускаем analogRead(), пока capture-task
+             * физически не освободил continuous ADC.
+             */
+            componentTestPending = true;
         }
         else {
-            Serial.printf("ENCODER CLICK IN MODE: %s\n", operatingModeName(getMode()));
+            Serial.printf("ENCODER CLICK IN MODE: %s\n", operatingModeName(mode));
         }
     }
 
-    // loop() остаётся только для лёгкого управления.
-    // Захват, TFT и HTTP/WebSocket живут в отдельных задачах.
+    if (mode != OperatingMode::ComponentAnalyzer) {
+        componentTestPending = false;
+    }
+
+    if (componentTestPending && scopeAdcReleased.load(std::memory_order_acquire)) {
+        componentTestPending = false;
+        componentTestActive.store(true, std::memory_order_release);
+
+        const ComponentResult result = componentAnalyzer.test();
+
+        scopeAdcNeedsRestore.store(true, std::memory_order_release);
+        componentTestActive.store(false, std::memory_order_release);
+
+        screen.renderComponentResult(result);
+        web.publishComponentResult(result);
+
+        Serial.printf("COMPONENT: %s\n", ComponentAnalyzer::typeName(result.type));
+
+        if (result.type == ComponentType::Resistor) {
+            Serial.printf("R: %.1f ohm\n", result.resistanceOhms);
+        }
+
+        if (result.type == ComponentType::Diode) {
+            Serial.printf(
+                "DIODE: %s -> %s  Vf=%lumV\n",
+                ComponentAnalyzer::pinName(result.anode),
+                ComponentAnalyzer::pinName(result.cathode),
+                result.forwardVoltageMv
+            );
+        }
+
+        if (result.type == ComponentType::NpnTransistor || result.type == ComponentType::PnpTransistor) {
+            Serial.printf("BASE: %s\n", ComponentAnalyzer::pinName(result.base));
+
+            Serial.printf(
+                "C/E candidates: %s / %s\n",
+                ComponentAnalyzer::pinName(result.transistorPin1),
+                ComponentAnalyzer::pinName(result.transistorPin2)
+            );
+
+            Serial.printf("Junction Vf: %lumV\n", result.forwardVoltageMv);
+        }
+
+        if (result.type == ComponentType::NChannelMosfet || result.type == ComponentType::PChannelMosfet) {
+            Serial.printf(
+                "G=%s D=%s S=%s\n",
+                ComponentAnalyzer::pinName(result.gate),
+                ComponentAnalyzer::pinName(result.drain),
+                ComponentAnalyzer::pinName(result.source)
+            );
+
+            Serial.printf(
+                "Body diode Vf=%lumV Channel ON=%lumV\n",
+                result.forwardVoltageMv,
+                result.channelOnMv
+            );
+        }
+    }
+
     delay(started ? 5 : 250);
 }
 
@@ -288,34 +319,59 @@ bool ScopeRuntime::webReadHold(void *context)
         return false;
     }
 
+    if (runtime->getMode() != OperatingMode::Oscilloscope) {
+        return true;
+    }
+
     return runtime->controls.isHold();
 }
 
 void ScopeRuntime::captureTask()
 {
     while (true) {
-        if (getMode() != OperatingMode::Oscilloscope) {
-            if (adc.isReady()) {
-                adc.end();
+        const OperatingMode mode = getMode();
+        const bool componentBusy = componentTestActive.load(std::memory_order_acquire);
 
-                Serial.println("ADC RELEASED FOR COMPONENT ANALYZER");
-            }
+        /*
+         * Вне Oscilloscope ничего не захватываем.
+         *
+         * Сам ADC/DMA driver НЕ уничтожаем. capture() после каждого
+         * кадра самостоятельно вызывает adc_digi_stop().
+         */
+        if (mode != OperatingMode::Oscilloscope || componentBusy) {
+            scopeAdcReleased.store(true, std::memory_order_release);
 
             vTaskDelay(pdMS_TO_TICKS(20));
 
             continue;
         }
 
+        scopeAdcReleased.store(false, std::memory_order_release);
+
         if (!adc.isReady()) {
-            const bool adcReady = adc.begin();
+            vTaskDelay(pdMS_TO_TICKS(200));
 
-            Serial.printf("ADC RESTORED: %s\n", adcReady ? "YES" : "NO");
+            continue;
+        }
 
-            if (!adcReady) {
+        /*
+         * Component Analyzer использует ADC1 через analogReadMilliVolts().
+         * Перед следующим кадром возвращаем конфигурацию digital ADC.
+         *
+         * DMA при этом не пересоздаётся.
+         */
+        if (scopeAdcNeedsRestore.exchange(false, std::memory_order_acq_rel)) {
+            if (!adc.restoreConfiguration()) {
+                scopeAdcNeedsRestore.store(true, std::memory_order_release);
+
+                Serial.println("ADC CONFIG RESTORE FAILED");
+
                 vTaskDelay(pdMS_TO_TICKS(200));
 
                 continue;
             }
+
+            Serial.println("ADC CONFIG RESTORED");
         }
 
         if (controls.isHold()) {
@@ -330,14 +386,26 @@ void ScopeRuntime::captureTask()
             continue;
         }
 
-    frame->sequence = ++frameSequence;
-    frame->sampleRate = adc.sampleRate();
-    frame->captureOk = adc.capture(frame->samples, frame->diagnostics);
+        /*
+         * Пока ждали свободный frame, режим мог измениться.
+         * В таком случае capture уже не запускаем.
+         */
+        if (
+            getMode() != OperatingMode::Oscilloscope ||
+            controls.isHold() ||
+            componentTestActive.load(std::memory_order_acquire)
+        ) {
+            xQueueSend(freeFramesQueue, &frame, portMAX_DELAY);
 
-    if (frame->captureOk) {
-        prepareFrame(*frame);
-            // debug::printFrame(*frame);
-            // debug::printRawDump(*frame);
+            continue;
+        }
+
+        frame->sequence = ++frameSequence;
+        frame->sampleRate = adc.sampleRate();
+        frame->captureOk = adc.capture(frame->samples, frame->diagnostics);
+
+        if (frame->captureOk) {
+            prepareFrame(*frame);
         }
 
         xQueueSend(readyFramesQueue, &frame, portMAX_DELAY);
@@ -487,7 +555,15 @@ void ScopeRuntime::setMode(OperatingMode mode)
 
     Serial.printf("MODE: %s -> %s\n", operatingModeName(previous), operatingModeName(mode));
 
-    web.publishState(mode, controls.isHold());
+    /*
+     * Вне Oscilloscope UI считает прибор остановленным,
+     * но реальный пользовательский HOLD не меняем.
+     */
+    const bool effectiveHold =
+        mode != OperatingMode::Oscilloscope ||
+        controls.isHold();
+
+    web.publishState(mode, effectiveHold);
 }
 
 OperatingMode ScopeRuntime::getMode() const
@@ -497,6 +573,15 @@ OperatingMode ScopeRuntime::getMode() const
 
 void ScopeRuntime::setHold(bool hold)
 {
+    /*
+     * HOLD относится только к Oscilloscope.
+     * В других режимах измерительный движок и так остановлен.
+     */
+    if (getMode() != OperatingMode::Oscilloscope) {
+        web.publishState(getMode(), true);
+        return;
+    }
+
     if (controls.isHold() == hold) {
         return;
     }

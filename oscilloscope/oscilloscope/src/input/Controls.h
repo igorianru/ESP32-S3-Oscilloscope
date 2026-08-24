@@ -20,13 +20,15 @@ private:
     bool previous = true;
     unsigned long lastChange = 0;
 
-    uint8_t encoderPreviousState = 0;
-    int8_t encoderAccumulator = 0;
+    static void encoderInterrupt(void *arg);
+
+    volatile uint8_t encoderPreviousState = 0;
+    volatile int8_t encoderAccumulator = 0;
+    volatile int8_t pendingEncoderSteps = 0;
 
     bool encoderKeyPrevious = true;
     uint32_t encoderKeyLastChange = 0;
 
-    int8_t pendingEncoderStep = 0;
     bool pendingEncoderClick = false;
 };
 

@@ -38,6 +38,7 @@ struct ComponentResult
     int source = -1;
 
     uint32_t channelOnMv = 0;
+    bool mosfetPinoutAmbiguous = false;
 };
 
 class ComponentAnalyzer
@@ -76,11 +77,13 @@ private:
 
     void releasePin(int index);
     void releaseAll();
+    void resetMosfetState();
     void driveStrong(int index, bool high);
     void driveWeak(int index, bool high);
     uint32_t readMillivolts(int index);
 
     PairMeasurement measurePair(int highPin, int lowPin, bool weak);
+    PairMeasurement measurePairControlled(int highPin, int lowPin, int controlPin, bool controlHigh, bool weak);
     JunctionMeasurement measureJunction(int fromPin, int toPin);
 
     bool detectTransistor(ComponentResult &result);
@@ -89,7 +92,32 @@ private:
     float calculateResistance(uint32_t differenceMv, float referenceResistance) const;
     uint32_t measureMosfetChannel(int gate, int drain, int source, bool pChannel, bool gateOn);
     bool detectMosfet(ComponentResult &result);
-    uint32_t measureMosfetBodyDiode(int gate, int drain, int source, bool pChannel);
+    bool detectMosfetFallback(ComponentResult &result);
+    JunctionMeasurement measureMosfetBodyDiode(int gate, int drain, int source, bool pChannel);
+    bool isMosfetGateIsolated(int gate, int first, int second);
+    struct MosfetGateSourceProbe
+    {
+        uint32_t candidateMv = 0;
+        uint32_t drainMv = 0;
+        uint32_t otherMv = 0;
+        uint32_t differenceMv = 0;
+    };
+
+    MosfetGateSourceProbe measureMosfetGateSourceProbe(
+        int candidate,
+        int drain,
+        int other,
+        bool pChannel
+    );
+
+    bool resolveMosfetGateSource(
+        int first,
+        int second,
+        int drain,
+        bool pChannel,
+        int &gate,
+        int &source
+    );
 };
 
 } // namespace scope

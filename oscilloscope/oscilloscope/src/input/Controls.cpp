@@ -1,20 +1,62 @@
 #include "Controls.h"
-
 #include <Arduino.h>
-
 #include "../config/ScopeConfig.h"
+#include <soc/gpio_reg.h>
+#include <soc/soc.h>
 
 namespace scope {
+
+const int8_t DRAM_ATTR ENCODER_TRANSITION_TABLE[16] = {
+    0, -1, 1, 0,
+    1, 0, 0, -1,
+    -1, 0, 0, 1,
+    0, 1, -1, 0
+};
 
 void Controls::begin()
 {
     pinMode(config::HOLD_BUTTON_PIN, INPUT_PULLUP);
-    pinMode(config::ENCODER_S1_PIN,INPUT_PULLUP);
-    pinMode(config::ENCODER_S2_PIN,INPUT_PULLUP);
+    pinMode(config::ENCODER_S1_PIN, INPUT_PULLUP);
+    pinMode(config::ENCODER_S2_PIN, INPUT_PULLUP);
     pinMode(config::ENCODER_KEY_PIN, INPUT_PULLUP);
 
     encoderPreviousState = (digitalRead(config::ENCODER_S1_PIN) << 1) | digitalRead(config::ENCODER_S2_PIN);
     encoderKeyPrevious = digitalRead(config::ENCODER_KEY_PIN);
+
+    attachInterruptArg(config::ENCODER_S1_PIN, encoderInterrupt, this, CHANGE);
+    attachInterruptArg(config::ENCODER_S2_PIN, encoderInterrupt, this, CHANGE);
+}
+
+void ARDUINO_ISR_ATTR Controls::encoderInterrupt(void *arg)
+{
+    auto *controls = static_cast<Controls *>(arg);
+
+    const uint32_t levels = REG_READ(GPIO_IN_REG);
+
+    const uint8_t currentState =
+      (((levels >> config::ENCODER_S1_PIN) & 1U) << 1) | ((levels >> config::ENCODER_S2_PIN) & 1U);
+
+    if (currentState != controls->encoderPreviousState) {
+        const uint8_t transition = (controls->encoderPreviousState << 2) | currentState;
+
+        controls->encoderAccumulator += ENCODER_TRANSITION_TABLE[transition];
+        controls->encoderPreviousState = currentState;
+
+        if (controls->encoderAccumulator >= 4) {
+            controls->encoderAccumulator = 0;
+
+            if (controls->pendingEncoderSteps < 8) {
+                controls->pendingEncoderSteps++;
+            }
+        }
+        else if (controls->encoderAccumulator <= -4) {
+            controls->encoderAccumulator = 0;
+
+            if (controls->pendingEncoderSteps > -8) {
+                controls->pendingEncoderSteps--;
+            }
+        }
+    }
 }
 
 bool Controls::update()
@@ -31,40 +73,6 @@ bool Controls::update()
     }
 
     previous = current;
-
-    // ------------------------------------------------------------
-    // Encoder rotation
-    // ------------------------------------------------------------
-
-    const uint8_t encoderCurrentState = (digitalRead(config::ENCODER_S1_PIN) << 1) |
-        digitalRead(config::ENCODER_S2_PIN);
-
-    if (encoderCurrentState != encoderPreviousState) {
-        static constexpr int8_t transitionTable[16] = {
-            0, -1,  1,  0,
-            1,  0,  0, -1,
-            -1,  0,  0,  1,
-            0,  1, -1,  0
-        };
-
-        const uint8_t transition = (encoderPreviousState << 2) | encoderCurrentState;
-
-        encoderAccumulator += transitionTable[transition];
-        encoderPreviousState = encoderCurrentState;
-
-        if (encoderAccumulator >= 4) {
-            encoderAccumulator = 0;
-            pendingEncoderStep = 1;
-
-            Serial.println("ENCODER: RIGHT");
-        }
-        else if (encoderAccumulator <= -4) {
-            encoderAccumulator = 0;
-            pendingEncoderStep = -1;
-
-            Serial.println("ENCODER: LEFT");
-        }
-    }
 
     // ------------------------------------------------------------
     // Encoder button
@@ -100,9 +108,23 @@ void Controls::setHold(bool hold)
 
 int8_t Controls::takeEncoderStep()
 {
-    const int8_t step = pendingEncoderStep;
+    int8_t step = 0;
 
-    pendingEncoderStep = 0;
+    if (pendingEncoderSteps > 0) {
+        pendingEncoderSteps--;
+        step = 1;
+    }
+    else if (pendingEncoderSteps < 0) {
+        pendingEncoderSteps++;
+        step = -1;
+    }
+
+    if (step > 0) {
+        Serial.println("ENCODER: RIGHT");
+    }
+    else if (step < 0) {
+        Serial.println("ENCODER: LEFT");
+    }
 
     return step;
 }

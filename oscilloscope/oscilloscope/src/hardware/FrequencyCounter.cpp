@@ -63,9 +63,29 @@ bool FrequencyCounter::begin()
     return true;
 }
 
+void FrequencyCounter::setEnabled(bool value)
+{
+    if (!ready || enabled == value) {
+        return;
+    }
+
+    enabled = value;
+
+    pcnt_counter_pause(PCNT_UNIT);
+    pcnt_counter_clear(PCNT_UNIT);
+
+    measurementStarted = false;
+    measurementStartUs = 0;
+    pulseAccumulator = 0;
+    pausedTimeUs = 0;
+    lastValidMeasurementMs = 0;
+    lastFrequencyHz = 0.0f;
+    signalPresent = false;
+}
+
 void FrequencyCounter::update()
 {
-    if (!ready) {
+    if (!ready || !enabled) {
         return;
     }
 

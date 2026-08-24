@@ -13,6 +13,7 @@ class AdcCapture
 public:
     bool begin();
     void end();
+    bool restoreConfiguration();
     bool capture(uint16_t *samples, CaptureDiagnostics &diagnostics);
 
     bool isReady() const;
@@ -22,6 +23,7 @@ public:
 private:
     alignas(4) uint8_t dmaBuffer[config::ADC_DMA_READ_BYTES] = {};
     esp_adc_cal_characteristics_t adcCharacteristics = {};
+    bool configureController();
     bool ready = false;
 };
 

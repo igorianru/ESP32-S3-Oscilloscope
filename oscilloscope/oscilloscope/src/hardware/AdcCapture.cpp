@@ -16,7 +16,7 @@ bool AdcCapture::begin()
     dmaConfig.adc1_chan_mask = BIT(config::ADC_CHANNEL);
     dmaConfig.adc2_chan_mask = 0;
 
-    esp_err_t result = adc_digi_initialize(&dmaConfig);
+    const esp_err_t result = adc_digi_initialize(&dmaConfig);
 
     Serial.printf("adc_digi_initialize: %s\n", esp_err_to_name(result));
 
@@ -26,11 +26,28 @@ bool AdcCapture::begin()
         return false;
     }
 
+    if (!configureController()) {
+        adc_digi_deinitialize();
+
+        ready = false;
+
+        return false;
+    }
+
+    esp_adc_cal_characterize(ADC_UNIT_1, ADC_ATTEN_DB_11, ADC_WIDTH_BIT_12, 1100, &adcCharacteristics);
+
+    ready = true;
+
+    return true;
+}
+
+bool AdcCapture::configureController()
+{
     static adc_digi_pattern_config_t adcPattern[1];
 
     adcPattern[0].atten = ADC_ATTEN_DB_11;
     adcPattern[0].channel = config::ADC_CHANNEL;
-    adcPattern[0].unit = 0; // 0 = ADC1 in the legacy digital ADC API.
+    adcPattern[0].unit = 0;
     adcPattern[0].bit_width = SOC_ADC_DIGI_MAX_BITWIDTH;
 
     adc_digi_configuration_t adcConfig = {};
@@ -43,20 +60,11 @@ bool AdcCapture::begin()
     adcConfig.conv_mode = ADC_CONV_SINGLE_UNIT_1;
     adcConfig.format = ADC_DIGI_OUTPUT_FORMAT_TYPE2;
 
-    result = adc_digi_controller_configure(&adcConfig);
+    const esp_err_t result = adc_digi_controller_configure(&adcConfig);
 
     Serial.printf("adc_digi_controller_configure: %s\n", esp_err_to_name(result));
 
-    if (result != ESP_OK) {
-        ready = false;
-
-        return false;
-    }
-
-    esp_adc_cal_characterize( ADC_UNIT_1, ADC_ATTEN_DB_11, ADC_WIDTH_BIT_12, 1100,  &adcCharacteristics);
-    ready = true;
-
-    return true;
+    return result == ESP_OK;
 }
 
 void AdcCapture::end()
@@ -75,6 +83,15 @@ void AdcCapture::end()
     if (result == ESP_OK) {
         ready = false;
     }
+}
+
+bool AdcCapture::restoreConfiguration()
+{
+    if (!ready) {
+        return false;
+    }
+
+    return configureController();
 }
 
 bool AdcCapture::capture(uint16_t *samples, CaptureDiagnostics &diagnostics)

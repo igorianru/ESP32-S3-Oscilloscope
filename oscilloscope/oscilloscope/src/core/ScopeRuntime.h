@@ -60,6 +60,11 @@ private:
 
     std::atomic<OperatingMode> currentMode{OperatingMode::Oscilloscope};
     std::atomic<bool> webActionPending{false};
+    std::atomic<bool> componentTestActive{false};
+    std::atomic<bool> scopeAdcReleased{false};
+    std::atomic<bool> scopeAdcNeedsRestore{false};
+
+    bool componentTestPending = false;
     uint32_t frameSequence = 0;
     bool started = false;
 };

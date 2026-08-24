@@ -8,6 +8,7 @@ class FrequencyCounter
 {
 public:
     bool begin();
+    void setEnabled(bool enabled);
     void update();
 
     bool isReady() const;
@@ -17,6 +18,7 @@ public:
 
 private:
     bool ready = false;
+    bool enabled = false;
     bool signalPresent = false;
     bool measurementStarted = false;
 
