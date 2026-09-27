@@ -61,39 +61,71 @@ void ARDUINO_ISR_ATTR Controls::encoderInterrupt(void *arg)
 
 bool Controls::update()
 {
-    const bool current = digitalRead(config::HOLD_BUTTON_PIN);
-
-    if (previous == HIGH && current == LOW && millis() - lastChange > config::BUTTON_DEBOUNCE_MS) {
-        lastChange = millis();
-        holdMode.store( !holdMode.load(std::memory_order_relaxed), std::memory_order_relaxed);
-
-        previous = current;
-
-        return true;
-    }
-
-    previous = current;
-
     // ------------------------------------------------------------
     // Encoder button
     // ------------------------------------------------------------
 
+    const uint32_t now = millis();
     const bool encoderKeyCurrent = digitalRead(config::ENCODER_KEY_PIN);
 
     if (
         encoderKeyPrevious == HIGH &&
         encoderKeyCurrent == LOW &&
-        millis() - encoderKeyLastChange > config::ENCODER_BUTTON_DEBOUNCE_MS
+        now - encoderKeyLastChange > config::ENCODER_BUTTON_DEBOUNCE_MS
     ) {
-        encoderKeyLastChange = millis();
-        pendingEncoderClick = true;
+    encoderKeyLastChange = now;
 
-        Serial.println("ENCODER: CLICK");
+    encoderKeyPressed = true;
+    encoderLongPressHandled = false;
+    encoderKeyPressedMs = now;
+    }
+
+    if (
+        encoderKeyPressed &&
+        !encoderLongPressHandled &&
+        encoderKeyCurrent == LOW &&
+        now - encoderKeyPressedMs >= ENCODER_LONG_PRESS_MS
+    ) {
+    encoderLongPressHandled = true;
+    pendingEncoderLongPress = true;
+
+    // Если до этого ждали второй клик, отменяем его.
+    encoderClickWaiting = false;
+
+    Serial.println("ENCODER: LONG PRESS");
+    }
+
+    if (
+        encoderKeyPrevious == LOW &&
+        encoderKeyCurrent == HIGH &&
+        encoderKeyPressed
+    ) {
+    encoderKeyPressed = false;
+
+    if (!encoderLongPressHandled) {
+        if (encoderClickWaiting && now - encoderFirstClickMs <= ENCODER_DOUBLE_CLICK_MS) {
+        encoderClickWaiting = false;
+        pendingEncoderDoubleClick = true;
+
+        Serial.println("ENCODER: DOUBLE CLICK");
+        }
+        else {
+        encoderClickWaiting = true;
+        encoderFirstClickMs = now;
+        }
+    }
+    }
+
+    if (encoderClickWaiting && now - encoderFirstClickMs > ENCODER_DOUBLE_CLICK_MS) {
+    encoderClickWaiting = false;
+    pendingEncoderClick = true;
+
+    Serial.println("ENCODER: CLICK");
     }
 
     encoderKeyPrevious = encoderKeyCurrent;
 
-    return false;
+  return false;
 }
 
 bool Controls::isHold() const
@@ -136,6 +168,24 @@ bool Controls::takeEncoderClick()
     pendingEncoderClick = false;
 
     return clicked;
+}
+
+bool Controls::takeEncoderDoubleClick()
+{
+  const bool clicked = pendingEncoderDoubleClick;
+
+  pendingEncoderDoubleClick = false;
+
+  return clicked;
+}
+
+bool Controls::takeEncoderLongPress()
+{
+  const bool pressed = pendingEncoderLongPress;
+
+  pendingEncoderLongPress = false;
+
+  return pressed;
 }
 
 } // namespace scope

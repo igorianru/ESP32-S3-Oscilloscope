@@ -6,6 +6,7 @@
 #include "../hardware/AdcCapture.h"
 #include "../model/ScopeTypes.h"
 #include "../modes/component/ComponentAnalyzer.h"
+#include "../model/LogicAnalyzerTypes.h"
 
 namespace scope {
 
@@ -16,6 +17,18 @@ public:
 
     void begin();
     void render(const ScopeFrame &frame, const AdcCapture &adc);
+
+    void renderLogicAnalyzer(
+        const LogicAnalyzer::Capture &capture,
+        int32_t viewOffsetSamples,
+        bool viewMode,
+        bool triggerSetup,
+        uint8_t triggerChannel,
+        bool triggerFalling,
+        uint32_t visibleSamples,
+        bool zoomMode
+    );
+
     void drawAdcError();
     void renderModePlaceholder(OperatingMode mode);
     void renderComponentResult(const ComponentResult &result);

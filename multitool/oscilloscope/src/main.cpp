@@ -13,13 +13,14 @@
  * Не подавать отрицательное напряжение и напряжение выше допустимого для ADC.
  */
 
+#include <Arduino.h>
 #include <esp_arduino_version.h>
 
 #if ESP_ARDUINO_VERSION_MAJOR >= 3
 #error "Этот проект рассчитан на Arduino-ESP32 2.x"
 #endif
 
-#include "./src/core/ScopeRuntime.h"
+#include "./core/ScopeRuntime.h"
 
 scope::ScopeRuntime runtime;
 

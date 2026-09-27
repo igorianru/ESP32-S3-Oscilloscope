@@ -252,6 +252,32 @@ void WebInterface::publishComponentResult(
     }
 }
 
+
+void WebInterface::publishLogicAnalyzer(
+    const LogicAnalyzer::Capture &capture
+)
+{
+    if (!ready || server == nullptr || !capture.ready) {
+        return;
+    }
+
+    BroadcastJob *job = reserveJob();
+
+    if (job == nullptr) {
+        return;
+    }
+
+    if (!buildLogicAnalyzerPayload(*job, capture)) {
+        releaseJob(*job);
+
+        return;
+    }
+
+    if (!queueJob(*job)) {
+        releaseJob(*job);
+    }
+}
+
 esp_err_t WebInterface::rootHandler(httpd_req_t *request)
 {
     auto *web = static_cast<WebInterface *>(request->user_ctx);
@@ -621,6 +647,93 @@ bool WebInterface::buildFramePayload(
     }
 
     if (!appendFormat(job.payload, sizeof(job.payload), used, "]}")) {
+        return false;
+    }
+
+    job.length = used;
+
+    return true;
+}
+
+
+bool WebInterface::buildLogicAnalyzerPayload(
+    BroadcastJob &job,
+    const LogicAnalyzer::Capture &capture
+)
+{
+    if (
+        capture.sampleCount == 0 ||
+        capture.sampleCount > LogicAnalyzer::MAX_SAMPLES ||
+        capture.channelCount == 0 ||
+        capture.channelCount > LogicAnalyzer::CHANNEL_COUNT
+    ) {
+        return false;
+    }
+
+    size_t used = 0;
+
+    constexpr size_t METADATA_RESERVE = 384;
+    constexpr uint32_t MAX_WEB_LOGIC_POINTS = 4096;
+
+    const size_t payloadCapacity = sizeof(job.payload);
+    const size_t availableForHex =
+        payloadCapacity > METADATA_RESERVE ? payloadCapacity - METADATA_RESERVE : 0;
+
+    uint32_t pointCount = static_cast<uint32_t>(availableForHex / 2);
+
+    if (pointCount > MAX_WEB_LOGIC_POINTS) {
+        pointCount = MAX_WEB_LOGIC_POINTS;
+    }
+
+    if (pointCount > capture.sampleCount) {
+        pointCount = capture.sampleCount;
+    }
+
+    if (pointCount < 2) {
+        return false;
+    }
+
+    if (!appendFormat(
+        job.payload,
+        sizeof(job.payload),
+        used,
+        "{\"type\":\"logic\",\"sampleRate\":%lu,\"sampleCount\":%lu,"
+        "\"channelCount\":%u,\"triggerChannel\":%u,\"triggerFalling\":%s,"
+        "\"triggerIndex\":%lu,\"pointCount\":%lu,\"data\":\"",
+        static_cast<unsigned long>(capture.sampleRate),
+        static_cast<unsigned long>(capture.sampleCount),
+        capture.channelCount,
+        capture.triggerChannel,
+        capture.triggerFalling ? "true" : "false",
+        static_cast<unsigned long>(capture.triggerIndex),
+        static_cast<unsigned long>(pointCount)
+    )) {
+        return false;
+    }
+
+    static constexpr char HEX_DIGITS[] = "0123456789ABCDEF";
+
+    for (uint32_t i = 0; i < pointCount; i++) {
+        uint32_t sampleIndex = 0;
+
+        if (pointCount > 1) {
+            sampleIndex = static_cast<uint32_t>(
+                (static_cast<uint64_t>(i) * (capture.sampleCount - 1)) /
+                (pointCount - 1)
+            );
+        }
+
+        const uint8_t value = capture.samples[sampleIndex];
+
+        if (used + 2 >= sizeof(job.payload)) {
+            return false;
+        }
+
+        job.payload[used++] = HEX_DIGITS[value >> 4];
+        job.payload[used++] = HEX_DIGITS[value & 0x0F];
+    }
+
+    if (!appendFormat(job.payload, sizeof(job.payload), used, "\"}")) {
         return false;
     }
 

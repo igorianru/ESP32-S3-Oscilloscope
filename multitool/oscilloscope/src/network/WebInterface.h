@@ -8,6 +8,7 @@
 #include "../core/OperatingMode.h"
 #include "../hardware/AdcCapture.h"
 #include "../model/ScopeTypes.h"
+#include "../model/LogicAnalyzerTypes.h"
 #include "../modes/component/ComponentAnalyzer.h"
 
 namespace scope {
@@ -34,6 +35,7 @@ public:
     void publishFrame( const ScopeFrame &frame, const AdcCapture &adc, OperatingMode mode, bool hold);
     void publishState(OperatingMode mode, bool hold);
     void publishComponentResult(const ComponentResult &result);
+    void publishLogicAnalyzer(const LogicAnalyzer::Capture &capture);
 
 private:
     struct BroadcastJob
@@ -76,6 +78,11 @@ private:
         BroadcastJob &job,
         OperatingMode mode,
         bool hold
+    );
+
+    bool buildLogicAnalyzerPayload(
+        BroadcastJob &job,
+        const LogicAnalyzer::Capture &capture
     );
 
     static bool appendFormat(

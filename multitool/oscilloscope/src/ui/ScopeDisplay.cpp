@@ -416,6 +416,25 @@ void ScopeDisplay::renderModePlaceholder(OperatingMode mode)
         backBuffer.setCursor(119, 292);
         backBuffer.println("R  DIODE  BJT  MOSFET");
     }
+    else if (mode == OperatingMode::LogicAnalyzer) {
+        backBuffer.setTextColor(COLOR_GREEN, COLOR_BLACK);
+        backBuffer.setTextSize(2);
+        backBuffer.setCursor(165, 110);
+        backBuffer.println("READY");
+
+        backBuffer.setTextColor(COLOR_WHITE, COLOR_BLACK);
+        backBuffer.setTextSize(2);
+        backBuffer.setCursor(125, 165);
+        backBuffer.println("PRESS: CAPTURE");
+
+        backBuffer.setTextColor(COLOR_GREY, COLOR_BLACK);
+        backBuffer.setTextSize(1);
+        backBuffer.setCursor(128, 210);
+        backBuffer.println("DOUBLE CLICK: VIEW");
+
+        backBuffer.setCursor(135, 240);
+        backBuffer.println("8 DIGITAL CHANNELS");
+    }
     else {
         backBuffer.setTextColor(COLOR_GREY, COLOR_BLACK);
         backBuffer.setTextSize(1);
@@ -434,6 +453,218 @@ void ScopeDisplay::renderModePlaceholder(OperatingMode mode)
     }
 
     backBuffer.pushSprite(0, 0);
+}
+
+void ScopeDisplay::renderLogicAnalyzer(
+    const LogicAnalyzer::Capture &capture,
+    int32_t viewOffsetSamples,
+    bool viewMode,
+    bool triggerSetup,
+    uint8_t triggerChannel,
+    bool triggerFalling,
+    uint32_t requestedVisibleSamples,
+    bool zoomMode
+)
+{
+  if (!backBufferReady || !capture.ready || capture.sampleCount < 2 || capture.sampleRate == 0) {
+    return;
+  }
+
+  constexpr int LABEL_X = 6;
+  constexpr int GRAPH_X = 42;
+  constexpr int GRAPH_Y = 48;
+  constexpr int GRAPH_W = 430;
+  constexpr int GRAPH_H = 256;
+
+  constexpr int CHANNEL_HEIGHT = GRAPH_H / LogicAnalyzer::CHANNEL_COUNT;
+
+  uint32_t visibleSamples = requestedVisibleSamples;
+
+  if (visibleSamples < 128) {
+    visibleSamples = 128;
+  }
+
+  if (visibleSamples > capture.sampleCount) {
+    visibleSamples = capture.sampleCount;
+  }
+
+  const uint32_t triggerSample = capture.triggerIndex;
+
+  uint32_t startSample = 0;
+
+  if (triggerSample > visibleSamples / 4) {
+    startSample = triggerSample - visibleSamples / 4;
+  }
+
+  if (startSample + visibleSamples > capture.sampleCount) {
+    startSample = capture.sampleCount - visibleSamples;
+  }
+
+  if (viewMode) {
+    const int64_t maximumStart =  static_cast<int64_t>(capture.sampleCount) - static_cast<int64_t>(visibleSamples);
+    int64_t adjustedStart =  static_cast<int64_t>(startSample) + static_cast<int64_t>(viewOffsetSamples);
+
+    if (adjustedStart < 0) {
+      adjustedStart = 0;
+    }
+
+    if (adjustedStart > maximumStart) {
+      adjustedStart = maximumStart;
+    }
+
+    startSample = static_cast<uint32_t>(adjustedStart);
+  }
+
+  backBuffer.fillSprite(COLOR_BLACK);
+
+  backBuffer.setTextColor(COLOR_CYAN, COLOR_BLACK);
+  backBuffer.setTextSize(1);
+  backBuffer.setCursor(6, 5);
+  backBuffer.print("LOGIC ANALYZER");
+
+  char sampleRateText[20];
+  formatSampleRate(capture.sampleRate, sampleRateText, sizeof(sampleRateText));
+
+  const float captureSeconds = static_cast<float>(visibleSamples) / static_cast<float>(capture.sampleRate);
+  const float timeDivSeconds = captureSeconds / 10.0f;
+
+  char timeDivText[20];
+  formatTimeDiv(timeDivSeconds, timeDivText, sizeof(timeDivText));
+
+  backBuffer.setTextColor(COLOR_WHITE, COLOR_BLACK);
+  backBuffer.setCursor(170, 5);
+  backBuffer.printf("%s  %s", sampleRateText, timeDivText);
+
+  backBuffer.setTextColor(COLOR_GREY, COLOR_BLACK);
+  backBuffer.setCursor(6, 24);
+  backBuffer.printf(
+      "%lu samples / %.3f ms",
+      static_cast<unsigned long>(visibleSamples),
+      captureSeconds * 1000.0f
+  );
+
+    backBuffer.setTextColor(COLOR_CYAN, COLOR_BLACK);
+    backBuffer.setCursor(300, 24);
+
+    if (triggerSetup) {
+        backBuffer.setTextColor(COLOR_CYAN, COLOR_BLACK);
+
+        backBuffer.setCursor(300, 4);
+        backBuffer.print("TRIGGER");
+
+        backBuffer.setCursor(300, 16);
+        backBuffer.printf("SOURCE: CH%u", triggerChannel);
+
+        backBuffer.setCursor(300, 28);
+        backBuffer.printf(
+            "EDGE: %s",
+            triggerFalling ? "FALLING" : "RISING"
+        );
+    }
+    else {
+        backBuffer.setTextColor(COLOR_CYAN, COLOR_BLACK);
+        backBuffer.setCursor(300, 24);
+
+        backBuffer.printf(
+            "TR:CH%u %s%s%s",
+            capture.triggerChannel,
+            capture.triggerFalling ? "F" : "R",
+            viewMode ? " VIEW" : "",
+            zoomMode ? " ZOOM" : ""
+        );
+    }
+
+    if (triggerSetup) {
+        backBuffer.setTextColor(COLOR_GREY, COLOR_BLACK);
+        backBuffer.setCursor(80, 310);
+        backBuffer.print("ROTATE: CHANNEL   CLICK: EDGE   HOLD: EXIT");
+    }
+
+  for (int division = 0; division <= 10; division++) {
+    const int x = GRAPH_X + division * GRAPH_W / 10;
+    backBuffer.drawFastVLine(x, GRAPH_Y, GRAPH_H, COLOR_GRID);
+  }
+
+  if (triggerSample >= startSample && triggerSample < startSample + visibleSamples) {
+    const int triggerX =
+        GRAPH_X +
+        static_cast<int>(
+            (static_cast<uint64_t>(triggerSample - startSample) * GRAPH_W) / visibleSamples
+        );
+
+    backBuffer.drawFastVLine(triggerX, GRAPH_Y, GRAPH_H, COLOR_CYAN);
+  }
+
+  for (uint8_t channel = 0; channel < capture.channelCount; channel++) {
+    const int channelTop = GRAPH_Y + channel * CHANNEL_HEIGHT;
+    const int yHigh = channelTop + 6;
+    const int yLow = channelTop + CHANNEL_HEIGHT - 7;
+    const int yMiddle = channelTop + CHANNEL_HEIGHT / 2;
+
+    backBuffer.setTextColor(COLOR_WHITE, COLOR_BLACK);
+    backBuffer.setTextSize(1);
+    backBuffer.setCursor(LABEL_X, yMiddle - 4);
+    backBuffer.printf("CH%u", channel);
+
+    backBuffer.drawFastHLine(GRAPH_X, channelTop + CHANNEL_HEIGHT - 1, GRAPH_W, COLOR_GRID);
+
+    bool previousState = capture.samples[startSample] & (1u << channel);
+    int previousY = previousState ? yHigh : yLow;
+
+    for (int x = 0; x < GRAPH_W; x++) {
+      uint32_t sampleStart =
+          startSample + (static_cast<uint64_t>(x) * visibleSamples) / GRAPH_W;
+
+      uint32_t sampleEnd =
+          startSample + (static_cast<uint64_t>(x + 1) * visibleSamples) / GRAPH_W;
+
+      if (sampleEnd <= sampleStart) {
+        sampleEnd = sampleStart + 1;
+      }
+
+      const uint32_t maximumSample = startSample + visibleSamples;
+
+      if (sampleEnd > maximumSample) {
+        sampleEnd = maximumSample;
+      }
+
+      bool hasLow = false;
+      bool hasHigh = false;
+
+      for (uint32_t sample = sampleStart; sample < sampleEnd; sample++) {
+        if (capture.samples[sample] & (1u << channel)) {
+          hasHigh = true;
+        }
+        else {
+          hasLow = true;
+        }
+      }
+
+      const int screenX = GRAPH_X + x;
+
+      if (hasLow && hasHigh) {
+        backBuffer.drawFastVLine(screenX, yHigh, yLow - yHigh + 1, COLOR_GREEN);
+      }
+      else {
+        const bool state = hasHigh;
+        const int y = state ? yHigh : yLow;
+
+        backBuffer.drawPixel(screenX, y, COLOR_GREEN);
+
+        if (x > 0 && y != previousY) {
+          const int top = min(y, previousY);
+          const int bottom = max(y, previousY);
+
+          backBuffer.drawFastVLine(screenX, top, bottom - top + 1, COLOR_GREEN);
+        }
+
+        previousState = state;
+        previousY = y;
+      }
+    }
+  }
+
+  backBuffer.pushSprite(0, 0);
 }
 
 void ScopeDisplay::drawAdcError()

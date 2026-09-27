@@ -15,6 +15,7 @@ void ScopeRuntime::begin()
     currentMode.store(settings.loadMode(), std::memory_order_relaxed);
     controls.begin();
     componentAnalyzer.begin();
+    logicAnalyzer.begin(41, 42, 2000000);
     const bool frequencyCounterReady = frequencyCounter.begin();
 
     Serial.printf("FREQUENCY COUNTER READY: %s\n", frequencyCounterReady ? "YES" : "NO");
@@ -137,30 +138,184 @@ void ScopeRuntime::begin()
 
 void ScopeRuntime::update()
 {
-    bool holdChanged = controls.update();
+    logicAnalyzer.update();
 
-    const int8_t encoderStep = controls.takeEncoderStep();
-
-    if (encoderStep != 0) {
-        int modeIndex = static_cast<int>(getMode());
-
-        modeIndex += encoderStep;
-
-        constexpr int MODE_COUNT = 4;
-
-        if (modeIndex < 0) {
-            modeIndex = MODE_COUNT - 1;
-        }
-
-        if (modeIndex >= MODE_COUNT) {
-            modeIndex = 0;
-        }
-
-        setMode(static_cast<OperatingMode>(modeIndex));
+    if (logicAnalyzer.takeNewCapture()) {
+        web.publishLogicAnalyzer(logicAnalyzer.getCapture());
     }
 
-    const OperatingMode mode = getMode();
-    const bool scopeRunning = mode == OperatingMode::Oscilloscope && !controls.isHold();
+    bool holdChanged = controls.update();
+
+    const bool encoderLongPress = controls.takeEncoderLongPress();
+    const bool encoderDoubleClick = controls.takeEncoderDoubleClick();
+    const bool encoderClick = controls.takeEncoderClick();
+    const int8_t encoderStep = controls.takeEncoderStep();
+
+    OperatingMode mode = getMode();
+
+    if (encoderLongPress && mode == OperatingMode::LogicAnalyzer) {
+        if (logicViewMode.load(std::memory_order_relaxed)) {
+            const bool zoomMode = !logicZoomMode.load(std::memory_order_relaxed);
+
+            logicZoomMode.store(zoomMode, std::memory_order_relaxed);
+
+            Serial.printf("LOGIC VIEW CONTROL: %s\n", zoomMode ? "ZOOM" : "PAN");
+        }
+        else {
+            const bool setupMode = !logicTriggerSetup.load(std::memory_order_relaxed);
+
+            logicTriggerSetup.store(setupMode, std::memory_order_relaxed);
+
+            Serial.printf("LOGIC TRIGGER SETUP: %s\n", setupMode ? "ON" : "OFF");
+        }
+    }
+
+    if (
+        encoderDoubleClick &&
+        mode == OperatingMode::LogicAnalyzer &&
+        !logicTriggerSetup.load(std::memory_order_relaxed)
+    ) {
+    const bool viewMode = !logicViewMode.load(std::memory_order_relaxed);
+
+    logicViewMode.store(viewMode, std::memory_order_relaxed);
+
+    if (!viewMode) {
+        logicViewOffsetSamples.store(0, std::memory_order_relaxed);
+        logicZoomMode.store(false, std::memory_order_relaxed);
+    }
+
+    Serial.printf("LOGIC ANALYZER VIEW: %s\n", viewMode ? "ON" : "OFF");
+    }
+
+    if (encoderStep != 0) {
+        if (
+            mode == OperatingMode::LogicAnalyzer &&
+            logicTriggerSetup.load(std::memory_order_relaxed)
+        ) {
+            int channel = logicTriggerChannel.load(std::memory_order_relaxed);
+
+            channel += encoderStep;
+
+            if (channel < 0) {
+            channel = LogicAnalyzer::CHANNEL_COUNT - 1;
+            }
+
+            if (channel >= LogicAnalyzer::CHANNEL_COUNT) {
+            channel = 0;
+            }
+
+            logicTriggerChannel.store(channel, std::memory_order_relaxed);
+
+            const bool falling = logicTriggerFalling.load(std::memory_order_relaxed);
+
+            logicAnalyzer.setTrigger(channel, falling);
+
+            Serial.printf(
+                "LOGIC TRIGGER: CH%d %s\n",
+                channel,
+                falling ? "FALLING" : "RISING"
+            );
+        }
+        else if (
+            mode == OperatingMode::LogicAnalyzer &&
+            logicViewMode.load(std::memory_order_relaxed)
+        ) {
+            if (logicZoomMode.load(std::memory_order_relaxed)) {
+                static constexpr uint32_t ZOOM_LEVELS[] = {
+                    16384,
+                    8192,
+                    4096,
+                    2048,
+                    1024,
+                    512,
+                    256,
+                    128
+                };
+
+                constexpr int ZOOM_LEVEL_COUNT = sizeof(ZOOM_LEVELS) / sizeof(ZOOM_LEVELS[0]);
+
+                uint32_t visibleSamples =
+                    logicVisibleSamples.load(std::memory_order_relaxed);
+
+                int zoomIndex = 0;
+
+                for (int i = 0; i < ZOOM_LEVEL_COUNT; i++) {
+                    if (ZOOM_LEVELS[i] == visibleSamples) {
+                        zoomIndex = i;
+                        break;
+                    }
+                }
+
+                zoomIndex += encoderStep;
+
+                if (zoomIndex < 0) {
+                    zoomIndex = 0;
+                }
+
+                if (zoomIndex >= ZOOM_LEVEL_COUNT) {
+                    zoomIndex = ZOOM_LEVEL_COUNT - 1;
+                }
+
+                visibleSamples = ZOOM_LEVELS[zoomIndex];
+
+                logicVisibleSamples.store(visibleSamples, std::memory_order_relaxed);
+
+                Serial.printf(
+                    "LOGIC ZOOM: %lu samples\n",
+                    static_cast<unsigned long>(visibleSamples)
+                );
+            }
+            else {
+                const uint32_t visibleSamples = logicVisibleSamples.load(std::memory_order_relaxed);
+
+                int32_t scrollStep = static_cast<int32_t>(visibleSamples / 4);
+
+                if (scrollStep < 16) {
+                    scrollStep = 16;
+                }
+
+                int32_t offset = logicViewOffsetSamples.load(std::memory_order_relaxed);
+
+                offset += static_cast<int32_t>(encoderStep) * scrollStep;
+
+                offset = constrain(
+                    offset,
+                    -static_cast<int32_t>(LogicAnalyzer::MAX_SAMPLES),
+                    static_cast<int32_t>(LogicAnalyzer::MAX_SAMPLES)
+                );
+
+                Serial.printf(
+                    "LOGIC VIEW OFFSET: %ld step=%ld\n",
+                    static_cast<long>(offset),
+                    static_cast<long>(scrollStep)
+                );
+
+                logicViewOffsetSamples.store(offset, std::memory_order_relaxed);
+
+            }
+        }
+        else {
+            int modeIndex = static_cast<int>(mode);
+
+            modeIndex += encoderStep;
+
+            constexpr int MODE_COUNT = 4;
+
+            if (modeIndex < 0) {
+            modeIndex = MODE_COUNT - 1;
+            }
+
+            if (modeIndex >= MODE_COUNT) {
+            modeIndex = 0;
+            }
+
+            setMode(static_cast<OperatingMode>(modeIndex));
+            mode = getMode();
+        }
+    }
+
+  mode = getMode();
+  const bool scopeRunning = mode == OperatingMode::Oscilloscope && !controls.isHold();
 
     /*
      * PCNT нужен только работающему осциллографу.
@@ -176,17 +331,49 @@ void ScopeRuntime::update()
         web.publishState(mode, controls.isHold());
     }
 
-    const bool actionRequested =
-        controls.takeEncoderClick() ||
+    const bool webActionRequested =
         webActionPending.exchange(false, std::memory_order_relaxed);
+
+    if (
+        encoderClick &&
+        mode == OperatingMode::LogicAnalyzer &&
+        logicTriggerSetup.load(std::memory_order_relaxed)
+    ) {
+        const bool falling = !logicTriggerFalling.load(std::memory_order_relaxed);
+
+        logicTriggerFalling.store(falling, std::memory_order_relaxed);
+
+        const uint8_t channel = logicTriggerChannel.load(std::memory_order_relaxed);
+
+        logicAnalyzer.setTrigger(channel, falling);
+
+        Serial.printf(
+            "LOGIC TRIGGER: CH%u %s\n",
+            channel,
+            falling ? "FALLING" : "RISING"
+        );
+    }
+
+    const bool actionRequested = (encoderClick && !logicTriggerSetup.load(std::memory_order_relaxed)) ||
+        webActionRequested;
 
     if (actionRequested) {
         if (mode == OperatingMode::ComponentAnalyzer) {
-            /*
-             * Не запускаем analogRead(), пока capture-task
-             * физически не освободил continuous ADC.
-             */
             componentTestPending = true;
+        }
+        else if (mode == OperatingMode::LogicAnalyzer) {
+            Serial.println("LOGIC ANALYZER: CAPTURE REQUEST");
+
+            logicViewOffsetSamples.store(0, std::memory_order_relaxed);
+
+            logicAnalyzer.setSampleRate(10000000);
+
+            logicAnalyzer.setTrigger(
+                logicTriggerChannel.load(std::memory_order_relaxed),
+                logicTriggerFalling.load(std::memory_order_relaxed)
+            );
+
+            logicAnalyzer.requestCapture();
         }
         else {
             Serial.printf("ENCODER CLICK IN MODE: %s\n", operatingModeName(mode));
@@ -423,8 +610,32 @@ void ScopeRuntime::renderTask()
         const OperatingMode mode = getMode();
 
         if (mode != OperatingMode::Oscilloscope) {
-            if (!placeholderDrawn || renderedMode != mode) {
+            if (mode == OperatingMode::LogicAnalyzer) {
+                if (logicAnalyzer.hasCapture()) {
+                    screen.renderLogicAnalyzer(
+                        logicAnalyzer.getCapture(),
+                        logicViewOffsetSamples.load(std::memory_order_relaxed),
+                        logicViewMode.load(std::memory_order_relaxed),
+                        logicTriggerSetup.load(std::memory_order_relaxed),
+                        logicTriggerChannel.load(std::memory_order_relaxed),
+                        logicTriggerFalling.load(std::memory_order_relaxed),
+                        logicVisibleSamples.load(std::memory_order_relaxed),
+                        logicZoomMode.load(std::memory_order_relaxed)
+                    );
+
+                    renderedMode = mode;
+                    placeholderDrawn = false;
+                }
+                else if (!placeholderDrawn || renderedMode != mode) {
+                    screen.renderModePlaceholder(mode);
+
+                    renderedMode = mode;
+                    placeholderDrawn = true;
+                }
+            }
+            else if (!placeholderDrawn || renderedMode != mode) {
                 screen.renderModePlaceholder(mode);
+
                 renderedMode = mode;
                 placeholderDrawn = true;
             }
@@ -552,6 +763,12 @@ void ScopeRuntime::setMode(OperatingMode mode)
 
     currentMode.store(mode, std::memory_order_relaxed);
     settings.saveMode(mode);
+
+    if (mode != OperatingMode::LogicAnalyzer) {
+        logicTriggerSetup.store(false, std::memory_order_relaxed);
+        logicViewMode.store(false, std::memory_order_relaxed);
+        logicViewOffsetSamples.store(0, std::memory_order_relaxed);
+    }
 
     Serial.printf("MODE: %s -> %s\n", operatingModeName(previous), operatingModeName(mode));
 
